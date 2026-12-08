@@ -6,15 +6,15 @@ import {
   acquireMetadataLock,
   cacheInternals,
   catalogCacheIsFresh,
-  contextWindowsCacheIsFresh,
   LOCK_STALE_MS,
   metadataCacheIsFresh,
   readCatalogCache,
-  readContextWindowsCache,
   readMetadataCache,
+  readServerMetadataCache,
+  serverMetadataCacheIsFresh,
   writeCatalogCache,
-  writeContextWindowsCache,
   writeMetadataCache,
+  writeServerMetadataCache,
 } from "./cache.js"
 
 async function root() {
@@ -42,20 +42,28 @@ describe("disk cache", () => {
     expect(metadataCacheIsFresh(Date.now() - 7 * 60 * 60_000)).toBe(false)
   })
 
-  test("round-trips context windows and rejects invalid limits", async () => {
+  test("round-trips server metadata and rejects malformed entries", async () => {
     const directory = await root()
-    await writeContextWindowsCache("http://cliproxy.test/v1", { "llama-cpp/local": 121_072 }, directory)
+    const key = "http://cliproxy.test/v1"
+    const server = {
+      codex: { "llama-cpp/local": { context: 121_072, efforts: ["low", "high"] }, other: {} },
+      modalities: { "llama-cpp/local": { input: ["text", "image"], output: ["text"] } },
+    }
+    const fetchedAt = Date.now() - 1_000
+    await writeServerMetadataCache(key, server, fetchedAt, directory)
 
-    const cached = await readContextWindowsCache("http://cliproxy.test/v1", directory)
-    expect(cached?.windows).toEqual({ "llama-cpp/local": 121_072 })
-    expect(contextWindowsCacheIsFresh(cached?.fetchedAt ?? 0)).toBe(true)
-    expect(contextWindowsCacheIsFresh(Date.now() - 3 * 60_000)).toBe(false)
+    expect(await readServerMetadataCache(key, directory)).toEqual({ server, fetchedAt })
+    expect(serverMetadataCacheIsFresh(fetchedAt)).toBe(true)
+    expect(serverMetadataCacheIsFresh(Date.now() - 3 * 60_000)).toBe(false)
 
-    await writeFile(
-      cacheInternals.contextWindowsPath("http://cliproxy.test/v1", directory),
-      JSON.stringify({ version: 1, fetchedAt: Date.now(), windows: { bad: -1 } }),
-    )
-    expect(await readContextWindowsCache("http://cliproxy.test/v1", directory)).toBeUndefined()
+    for (const bad of [
+      { codex: { local: { context: -1 } } },
+      { codex: { local: { efforts: "low" } } },
+      { modalities: { local: { input: [1] } } },
+    ]) {
+      await writeServerMetadataCache(key, bad as never, fetchedAt, directory)
+      expect(await readServerMetadataCache(key, directory)).toBeUndefined()
+    }
   })
 
   test("lets only one process hold the metadata lock", async () => {

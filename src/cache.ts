@@ -2,14 +2,14 @@ import { createHash } from "node:crypto"
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
-import type { CatalogModel, ContextWindows, ModelMetadataCatalog } from "./catalog.js"
+import type { CatalogModel, ModelMetadataCatalog, ServerMetadata } from "./catalog.js"
 
 const CACHE_VERSION = 1
 const METADATA_TTL_MS = 6 * 60 * 60_000
 const CATALOG_TTL_MS = 30_000
 // The Codex catalog is several megabytes on a busy server. Let processes that
 // refresh close together share one download.
-const CONTEXT_WINDOWS_TTL_MS = 2 * 60_000
+const SERVER_METADATA_TTL_MS = 2 * 60_000
 // Longer than one metadata request. discoveryTimeoutMs defaults to 10s, and a
 // cold models.dev download can use most of that. A shorter stale window lets a
 // second process steal the lock from a download that is still running.
@@ -27,10 +27,10 @@ type MetadataCache = {
   catalog: ModelMetadataCatalog
 }
 
-type ContextWindowsCache = {
+type ServerMetadataCache = {
   version: number
   fetchedAt: number
-  windows: ContextWindows
+  server: ServerMetadata
 }
 
 export function cacheRoot() {
@@ -52,8 +52,8 @@ function metadataPath(url: string, root: string) {
   return join(root, `metadata-${cacheKey(url)}.json`)
 }
 
-function contextWindowsPath(key: string, root: string) {
-  return join(root, `context-${cacheKey(key)}.json`)
+function serverMetadataPath(key: string, root: string) {
+  return join(root, `server-${cacheKey(key)}.json`)
 }
 
 function lockPath(name: string, root: string) {
@@ -157,40 +157,68 @@ export async function writeMetadataCache(
   await writeJson(metadataPath(url, root), value)
 }
 
-export async function readContextWindowsCache(
+export async function readServerMetadataCache(
   key: string,
   root = cacheRoot(),
-): Promise<{ windows: ContextWindows; fetchedAt: number } | undefined> {
-  const value = await readJson(contextWindowsPath(key, root))
+): Promise<{ server: ServerMetadata; fetchedAt: number } | undefined> {
+  const value = await readJson(serverMetadataPath(key, root))
   if (!isRecord(value) || value.version !== CACHE_VERSION) return
-  if (!isRecord(value.windows) || typeof value.fetchedAt !== "number") return
-  const windows = value.windows
-  if (
-    !Object.values(windows).every(
-      (context) => typeof context === "number" && Number.isSafeInteger(context) && context > 0,
-    )
-  ) {
-    return
-  }
+  if (!isRecord(value.server) || typeof value.fetchedAt !== "number") return
+  const { codex, modalities } = value.server
+  if (codex !== undefined && !isRecordOf(codex, isCodexCatalogEntry)) return
+  if (modalities !== undefined && !isRecordOf(modalities, isModalities)) return
 
-  return { windows: windows as ContextWindows, fetchedAt: value.fetchedAt }
+  return { server: value.server as ServerMetadata, fetchedAt: value.fetchedAt }
 }
 
-export async function writeContextWindowsCache(
+/**
+ * `fetchedAt` is when every part was last downloaded together. A refresh that
+ * updates only one part keeps the older time so the next refresh retries.
+ */
+export async function writeServerMetadataCache(
   key: string,
-  windows: ContextWindows,
+  server: ServerMetadata,
+  fetchedAt: number,
   root = cacheRoot(),
 ) {
-  const value: ContextWindowsCache = {
+  const value: ServerMetadataCache = {
     version: CACHE_VERSION,
-    fetchedAt: Date.now(),
-    windows,
+    fetchedAt,
+    server,
   }
-  await writeJson(contextWindowsPath(key, root), value)
+  await writeJson(serverMetadataPath(key, root), value)
 }
 
-export function contextWindowsCacheIsFresh(fetchedAt: number, now = Date.now()) {
-  return now - fetchedAt < CONTEXT_WINDOWS_TTL_MS
+export function serverMetadataCacheIsFresh(fetchedAt: number, now = Date.now()) {
+  return now - fetchedAt < SERVER_METADATA_TTL_MS
+}
+
+function isRecordOf(value: unknown, item: (value: unknown) => boolean) {
+  return isRecord(value) && Object.values(value).every(item)
+}
+
+function isTokenLimit(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+}
+
+function isStringList(value: unknown) {
+  return Array.isArray(value) && value.every((item) => typeof item === "string")
+}
+
+function isCodexCatalogEntry(value: unknown) {
+  return (
+    isRecord(value) &&
+    (value.context === undefined || isTokenLimit(value.context)) &&
+    (value.efforts === undefined || isStringList(value.efforts))
+  )
+}
+
+function isModalities(value: unknown) {
+  return (
+    isRecord(value) &&
+    (value.input === undefined || isStringList(value.input)) &&
+    (value.output === undefined || isStringList(value.output))
+  )
 }
 
 async function tryAcquire(path: string): Promise<(() => Promise<void>) | undefined> {
@@ -266,7 +294,7 @@ export async function acquireMetadataLock(
 export const cacheInternals = {
   cacheKey,
   catalogPath,
-  contextWindowsPath,
+  serverMetadataPath,
   metadataPath,
   lockPath,
   writeJson,
