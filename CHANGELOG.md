@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
 ### Added
 
 - Models without models.dev metadata now get the context window, input and
@@ -20,6 +22,7 @@ and this project follows [Semantic Versioning](https://semver.org/).
   Models matched by models.dev are unchanged. Set `serverMetadata: false` to
   skip both requests, or `serverReasoningLevels: false` to skip only the
   variants.
+  ([#10](https://github.com/moutansos/opencode2-cliproxyapi/pull/10))
 
 ## [0.4.2] - 2026-11-10
 
@@ -188,7 +191,8 @@ Initial release of `opencode2-cliproxyapi`, the OpenCode V2 port of
 - Manual merging of existing `provider.cliproxyapi` config. V2 layers user
   configuration over registered provider sources automatically.
 
-[Unreleased]: https://github.com/moutansos/opencode2-cliproxyapi/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/moutansos/opencode2-cliproxyapi/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/moutansos/opencode2-cliproxyapi/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/moutansos/opencode2-cliproxyapi/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/moutansos/opencode2-cliproxyapi/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/moutansos/opencode2-cliproxyapi/compare/v0.3.1...v0.4.0
