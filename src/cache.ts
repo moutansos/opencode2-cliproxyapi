@@ -2,11 +2,14 @@ import { createHash } from "node:crypto"
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
-import type { CatalogModel, ModelMetadataCatalog } from "./catalog.js"
+import type { CatalogModel, ContextWindows, ModelMetadataCatalog } from "./catalog.js"
 
 const CACHE_VERSION = 1
 const METADATA_TTL_MS = 6 * 60 * 60_000
 const CATALOG_TTL_MS = 30_000
+// The Codex catalog is several megabytes on a busy server. Let processes that
+// refresh close together share one download.
+const CONTEXT_WINDOWS_TTL_MS = 2 * 60_000
 // Longer than one metadata request. discoveryTimeoutMs defaults to 10s, and a
 // cold models.dev download can use most of that. A shorter stale window lets a
 // second process steal the lock from a download that is still running.
@@ -22,6 +25,12 @@ type MetadataCache = {
   version: number
   fetchedAt: number
   catalog: ModelMetadataCatalog
+}
+
+type ContextWindowsCache = {
+  version: number
+  fetchedAt: number
+  windows: ContextWindows
 }
 
 export function cacheRoot() {
@@ -41,6 +50,10 @@ function catalogPath(key: string, root: string) {
 
 function metadataPath(url: string, root: string) {
   return join(root, `metadata-${cacheKey(url)}.json`)
+}
+
+function contextWindowsPath(key: string, root: string) {
+  return join(root, `context-${cacheKey(key)}.json`)
 }
 
 function lockPath(name: string, root: string) {
@@ -144,6 +157,42 @@ export async function writeMetadataCache(
   await writeJson(metadataPath(url, root), value)
 }
 
+export async function readContextWindowsCache(
+  key: string,
+  root = cacheRoot(),
+): Promise<{ windows: ContextWindows; fetchedAt: number } | undefined> {
+  const value = await readJson(contextWindowsPath(key, root))
+  if (!isRecord(value) || value.version !== CACHE_VERSION) return
+  if (!isRecord(value.windows) || typeof value.fetchedAt !== "number") return
+  const windows = value.windows
+  if (
+    !Object.values(windows).every(
+      (context) => typeof context === "number" && Number.isSafeInteger(context) && context > 0,
+    )
+  ) {
+    return
+  }
+
+  return { windows: windows as ContextWindows, fetchedAt: value.fetchedAt }
+}
+
+export async function writeContextWindowsCache(
+  key: string,
+  windows: ContextWindows,
+  root = cacheRoot(),
+) {
+  const value: ContextWindowsCache = {
+    version: CACHE_VERSION,
+    fetchedAt: Date.now(),
+    windows,
+  }
+  await writeJson(contextWindowsPath(key, root), value)
+}
+
+export function contextWindowsCacheIsFresh(fetchedAt: number, now = Date.now()) {
+  return now - fetchedAt < CONTEXT_WINDOWS_TTL_MS
+}
+
 async function tryAcquire(path: string): Promise<(() => Promise<void>) | undefined> {
   const token = `${process.pid}.${Date.now()}.${Math.random()}`
   let handle: Awaited<ReturnType<typeof open>> | undefined
@@ -217,6 +266,7 @@ export async function acquireMetadataLock(
 export const cacheInternals = {
   cacheKey,
   catalogPath,
+  contextWindowsPath,
   metadataPath,
   lockPath,
   writeJson,

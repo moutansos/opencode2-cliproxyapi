@@ -7,6 +7,18 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Context windows that CLIProxyAPI knows but leaves out of `/v1/models`, such
+  as `max-context-length` on an `openai-compatibility` model (for example a
+  self-hosted llama.cpp server), now reach OpenCode. The plugin reads them from
+  CLIProxyAPI's Codex-client catalog (`/v1/models?client_version=cpa`) in the
+  background, only for models without models.dev metadata and without a
+  `context_length` in `/v1/models`. The server's default template window, which
+  every model without a known context inherits, is ignored. Models matched by
+  models.dev keep their current limits. Set `codexContextWindows: false` to skip
+  the request.
+
 ## [0.4.2] - 2026-11-10
 
 ### Fixed

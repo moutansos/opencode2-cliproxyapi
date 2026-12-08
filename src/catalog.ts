@@ -115,6 +115,72 @@ export async function discoverModels(input: {
   return parseCatalog(await response.json())
 }
 
+/**
+ * Context windows CLIProxyAPI knows for a model, keyed by model ID. Read from
+ * its Codex-client catalog because the plain `/v1/models` list omits them.
+ */
+export type ContextWindows = Record<string, number>
+
+// `cpa` identifies a CLIProxyAPI-aware client. The value only shapes reasoning
+// metadata; it does not filter the model list.
+const CODEX_CATALOG_CLIENT_VERSION = "cpa"
+
+/**
+ * Parses CLIProxyAPI's Codex-client catalog (`/v1/models?client_version=...`).
+ *
+ * Every entry carries a `context_window`. Models whose context CLIProxyAPI does
+ * not know inherit the value of the server's default Codex template, so that
+ * value says nothing about the deployment. The value shared by a strict
+ * majority of entries is treated as that default and dropped. When no value
+ * has a majority the default cannot be identified and nothing is returned.
+ */
+export function parseContextWindows(input: unknown): ContextWindows {
+  if (!isRecord(input) || !Array.isArray(input.models)) {
+    throw new Error("CLIProxyAPI Codex model catalog is missing the models array")
+  }
+
+  const windows = new Map<string, number>()
+  for (const item of input.models) {
+    if (!isRecord(item) || typeof item.slug !== "string" || item.slug.trim() === "") continue
+    const context = tokenLimit(item.context_window)
+    if (context !== undefined && !windows.has(item.slug)) windows.set(item.slug, context)
+  }
+
+  const counts = new Map<number, number>()
+  for (const context of windows.values()) counts.set(context, (counts.get(context) ?? 0) + 1)
+  let inherited: number | undefined
+  for (const [context, count] of counts) {
+    if (count * 2 > windows.size) inherited = context
+  }
+  if (inherited === undefined) return {}
+
+  return Object.fromEntries([...windows].filter(([, context]) => context !== inherited))
+}
+
+export async function discoverContextWindows(input: {
+  baseURL: string
+  apiKey?: string
+  timeoutMs: number
+  fetcher?: typeof fetch
+}) {
+  const response = await (input.fetcher ?? fetch)(
+    `${input.baseURL}/models?client_version=${CODEX_CATALOG_CLIENT_VERSION}`,
+    {
+      headers: input.apiKey ? { Authorization: `Bearer ${input.apiKey}` } : undefined,
+      signal: AbortSignal.timeout(input.timeoutMs),
+    },
+  )
+
+  if (!response.ok) {
+    const detail = (await response.text()).trim().slice(0, 300)
+    throw new Error(
+      `CLIProxyAPI context window discovery failed with HTTP ${response.status}${detail ? `: ${detail}` : ""}`,
+    )
+  }
+
+  return parseContextWindows(await response.json())
+}
+
 export function parseModelMetadataCatalog(input: unknown): ModelMetadataCatalog {
   if (!isRecord(input)) throw new Error("Model metadata service returned a non-object catalog")
 

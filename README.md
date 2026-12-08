@@ -92,6 +92,7 @@ pick up changes immediately.
 | `modelMetadataURL` | `https://models.dev/api.json` | Dynamic model metadata. Set to `false` to disable enrichment and use only inferred defaults. |
 | `discoveryTimeoutMs` | `10000` | CLIProxyAPI model-discovery timeout. Also bounds the optional, non-blocking metadata request. |
 | `refreshIntervalMs` | `300000` | Background catalog refresh interval. Set to `0` to refresh only at startup. |
+| `codexContextWindows` | `true` | Read context windows CLIProxyAPI knows from its Codex-client catalog, for models without models.dev metadata. See [Server context windows](#server-context-windows). Set to `false` to skip that request. |
 | `archiveThread` | `true` | Send the OpenCode session ID as the `X-Thread-Id` header on every model request. CLIProxyAPI's session archive uses that header to group a session's requests together. It does not change which credential CLIProxyAPI selects, because session affinity uses OpenCode's `X-Session-Id` first. Set to `false` to leave the header unset. A header the caller already set is kept, including a different casing such as `x-thread-id`. |
 
 The plugin registers the provider before contacting either service, so a slow
@@ -161,7 +162,9 @@ Each field is merged independently, from highest to lowest priority:
    layers on top of the plugin.
 2. Live metadata from CLIProxyAPI.
 3. The `modelMetadataURL` catalog (models.dev by default).
-4. OpenCode defaults (`context` 200000, `output` 32000).
+4. For context only, and only for models without a catalog match, the
+   [server context window](#server-context-windows).
+5. OpenCode defaults (`context` 200000, `output` 32000).
 
 A live context wins even when it is smaller than the catalog value. Live
 metadata applies even if the model is not in the catalog, if enrichment is
@@ -176,6 +179,47 @@ To keep budgets coherent when a live limit is present, the plugin also:
   the server sends no `max_completion_tokens`. For example, a live context of
   8192 with a catalog output of 32768 resolves to output 2048;
 - caps an inherited input limit to context minus output.
+
+### Server context windows
+
+Stock CLIProxyAPI keeps the context windows it knows out of `/v1/models`. That
+includes `max-context-length` on an `openai-compatibility` model, which is how
+a self-hosted llama.cpp or vLLM server declares its window:
+
+```yaml
+openai-compatibility:
+  - name: "llama-cpp-desktop1"
+    base-url: "http://desktop1:8080/v1"
+    models:
+      - name: "qwen4-35b-a3b"
+        alias: "llama-cpp/qwen4-35b-a3b"
+        max-context-length: 131072
+```
+
+CLIProxyAPI does publish these windows in its Codex-client catalog
+(`/v1/models?client_version=cpa`). After model discovery, the plugin downloads
+that catalog in the background and uses its `context_window` as the model's
+live context, but only for a model that:
+
+- has no models.dev metadata (catalog models keep their current limits), and
+- has no `context_length` in `/v1/models`.
+
+Every model whose context CLIProxyAPI does not know inherits the context
+window of the server's default Codex template (272000 at the time of writing),
+so the plugin treats the value most models share as that default and ignores
+it. As a result:
+
+- a configured window equal to that default is ignored and the model keeps
+  OpenCode's default;
+- if no single value is shared by more than half of the models, no window is
+  applied.
+
+Output budgets follow the live-context rules above. The catalog can be several
+megabytes, so the result is cached for two minutes under the plugin's cache
+directory and shared by every OpenCode process. The plugin skips the request
+when every model already reports a `context_length`. If the request fails, the
+previous windows stay in use. Set `codexContextWindows` to `false` to turn this
+off.
 
 ### Customizing discovered models
 

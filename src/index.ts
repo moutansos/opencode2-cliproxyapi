@@ -2,17 +2,22 @@ import { Model, Plugin, Provider } from "@opencode/plugin"
 import {
   acquireMetadataLock,
   catalogCacheIsFresh,
+  contextWindowsCacheIsFresh,
   metadataCacheIsFresh,
   readCatalogCache,
+  readContextWindowsCache,
   readMetadataCache,
   writeCatalogCache,
+  writeContextWindowsCache,
   writeMetadataCache,
 } from "./cache.js"
 import {
+  discoverContextWindows,
   discoverModelMetadata,
   discoverModels,
   normalizeBaseURL,
   type CatalogModel,
+  type ContextWindows,
   type LiveMetadata,
   type ModelMetadata,
   type ModelMetadataCatalog,
@@ -66,6 +71,12 @@ type ConnectorOptions = {
    * archives group every request from one session. Defaults to true.
    */
   archiveThread?: boolean
+  /**
+   * Read context windows CLIProxyAPI knows (such as `max-context-length` on an
+   * `openai-compatibility` model) from its Codex-client catalog, for models
+   * without models.dev metadata. Defaults to true.
+   */
+  codexContextWindows?: boolean
 }
 
 // When a server supplies a context window but no output limit, an inherited
@@ -104,6 +115,7 @@ export default Plugin.define({
     const metadataURL = options.modelMetadataURL ?? DEFAULT_MODEL_METADATA_URL
     const archiveThread = options.archiveThread ?? true
     const modelProtocols = options.modelProtocols
+    const codexContextWindows = options.codexContextWindows ?? true
     // The catalog is not secret and does not vary by credential. Keying only on
     // the server lets every location share one cache entry.
     const catalogCacheKey = baseURL
@@ -124,6 +136,7 @@ export default Plugin.define({
 
     let catalog: CatalogModel[] = []
     let metadata: ModelMetadataCatalog = {}
+    let contextWindows: ContextWindows = {}
     let registered = false
     let closed = false
     let refreshPromise: Promise<void> | undefined
@@ -131,7 +144,13 @@ export default Plugin.define({
     const rebuild = async (reload: boolean) => {
       if (closed) return
       source.models = catalog.map((model) =>
-        buildModel({ providerID, model, metadata, modelProtocols }),
+        buildModel({
+          providerID,
+          model,
+          metadata,
+          modelProtocols,
+          contextWindow: contextWindows[model.id],
+        }),
       )
       if (reload && registered && !closed) await ctx.provider.reload()
     }
@@ -180,17 +199,40 @@ export default Plugin.define({
       await rebuild(true)
     }
 
+    const refreshContextWindows = async () => {
+      if (!codexContextWindows || closed) return
+      // Plain /v1/models already reports every context; skip the large download.
+      if (!catalog.some((model) => model.live?.limit?.context === undefined)) return
+      let discovered: ContextWindows
+      try {
+        discovered = await loadContextWindows({ baseURL, apiKey, timeoutMs })
+      } catch (error) {
+        // Keep the windows already in use. A server without the Codex catalog
+        // simply leaves the existing limits unchanged.
+        const message = error instanceof Error ? error.message : String(error)
+        console.warn(`[cliproxyapi] ${message}`)
+        return
+      }
+      if (closed || sameContextWindows(contextWindows, discovered)) return
+      contextWindows = discovered
+      await rebuild(true)
+    }
+
     // A previous process may already have the catalogs. Use them immediately so
     // models are available even when this process loses the download race, then
     // refresh in the background.
-    const [cachedCatalog, cachedMetadata] = await Promise.all([
+    const [cachedCatalog, cachedMetadata, cachedContextWindows] = await Promise.all([
       readCatalogCache(catalogCacheKey).catch(() => undefined),
       metadataURL === false
         ? Promise.resolve(undefined)
         : readMetadataCache(metadataURL).catch(() => undefined),
+      codexContextWindows
+        ? readContextWindowsCache(catalogCacheKey).catch(() => undefined)
+        : Promise.resolve(undefined),
     ])
     if (cachedCatalog?.models.length) catalog = cachedCatalog.models
     if (cachedMetadata) metadata = cachedMetadata.catalog
+    if (cachedContextWindows) contextWindows = cachedContextWindows.windows
     if (catalog.length > 0) await rebuild(false)
 
     // Register the provider immediately so activation never depends on a
@@ -228,6 +270,8 @@ export default Plugin.define({
           // compete with model discovery when several locations load at once.
           await refreshCatalog(true, true)
           if (closed) return
+          await refreshContextWindows()
+          if (closed) return
           await refreshMetadata()
         } finally {
           refreshPromise = undefined
@@ -264,23 +308,31 @@ export default Plugin.define({
 })
 
 export {
+  discoverContextWindows,
   discoverModelMetadata,
   discoverModels,
   normalizeBaseURL,
   parseCatalog,
+  parseContextWindows,
   parseModelMetadataCatalog,
 } from "./catalog.js"
-export type { CatalogModel, ModelMetadata, ModelMetadataCatalog } from "./catalog.js"
+export type { CatalogModel, ContextWindows, ModelMetadata, ModelMetadataCatalog } from "./catalog.js"
 
 export function buildModel(input: {
   providerID: Provider.ID
   model: CatalogModel
   metadata: ModelMetadataCatalog
   modelProtocols?: Record<string, "chat" | "responses">
+  /** Context window from CLIProxyAPI's Codex catalog. Used only without catalog metadata. */
+  contextWindow?: number
 }): Model.Info {
   const modelID = Model.ID.make(input.model.id)
   const resolved = resolveMetadata(input.metadata, input.model)
   const metadata = resolved.metadata
+  const liveLimit =
+    input.contextWindow !== undefined && !metadata && input.model.live?.limit?.context === undefined
+      ? { ...input.model.live?.limit, context: input.contextWindow }
+      : input.model.live?.limit
   const image = isImageModel(input.model.id)
   const anthropic = usesAnthropicMessages(input.model, resolved.npm)
   const protocol = anthropic
@@ -292,7 +344,7 @@ export function buildModel(input: {
   const efforts = metadata?.reasoningEfforts ?? (anthropic ? [...DEFAULT_ANTHROPIC_EFFORTS] : undefined)
   const defaults = Model.Info.default(input.providerID, modelID)
   const limit = resolveLimit({
-    live: input.model.live?.limit,
+    live: liveLimit,
     catalog: metadata?.limit,
     fallback: defaults.limit,
   })
@@ -475,6 +527,35 @@ function loadCatalog(input: {
   return pending
 }
 
+const contextWindowRequests = new Map<string, Promise<ContextWindows>>()
+
+function loadContextWindows(input: { baseURL: string; apiKey?: string; timeoutMs: number }) {
+  const requestKey = `${input.baseURL}\0${input.apiKey ?? ""}`
+  const existing = contextWindowRequests.get(requestKey)
+  if (existing) return existing
+
+  const pending = (async () => {
+    const cached = await readContextWindowsCache(input.baseURL).catch(() => undefined)
+    if (cached && contextWindowsCacheIsFresh(cached.fetchedAt)) return cached.windows
+    const windows = await discoverContextWindows(input)
+    await writeContextWindowsCache(input.baseURL, windows).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error)
+      console.warn(`[cliproxyapi] could not update the context window cache: ${message}`)
+    })
+    return windows
+  })().finally(() => {
+    contextWindowRequests.delete(requestKey)
+  })
+
+  contextWindowRequests.set(requestKey, pending)
+  return pending
+}
+
+function sameContextWindows(left: ContextWindows, right: ContextWindows) {
+  const keys = Object.keys(left)
+  return keys.length === Object.keys(right).length && keys.every((key) => left[key] === right[key])
+}
+
 type ModelMetadataDiscovery = {
   catalog: ModelMetadataCatalog
   /** True when this is a fallback, not a completed fetch. */
@@ -597,6 +678,7 @@ function readOptions(input: Record<string, unknown>): ConnectorOptions {
         ? input.refreshIntervalMs
         : undefined,
     archiveThread: input.archiveThread === false ? false : undefined,
+    codexContextWindows: input.codexContextWindows === false ? false : undefined,
   }
 }
 

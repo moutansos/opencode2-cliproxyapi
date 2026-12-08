@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import {
+  discoverContextWindows,
   discoverModelMetadata,
   discoverModels,
   normalizeBaseURL,
   parseCatalog,
+  parseContextWindows,
   parseLiveMetadata,
   parseModelMetadataCatalog,
 } from "./catalog.js"
@@ -251,5 +253,90 @@ describe("parseLiveMetadata", () => {
   test("keeps output-only and name-only metadata", () => {
     expect(parseLiveMetadata({ max_completion_tokens: 1024 })).toEqual({ limit: { output: 1024 } })
     expect(parseLiveMetadata({ display_name: " Local Model " })).toEqual({ name: "Local Model" })
+  })
+})
+
+describe("parseContextWindows", () => {
+  const entry = (slug: unknown, context_window: unknown) => ({ slug, context_window, display_name: "x" })
+
+  test("drops the inherited template window and keeps configured ones", () => {
+    expect(
+      parseContextWindows({
+        models: [
+          entry("OpenRouter/qwen/qwen3-32b", 272_000),
+          entry("NewLlama/qwen3.8:27b", 272_000),
+          entry("gpt-6-sol", 272_000),
+          entry("llama-cpp/qwen4-35b-a3b", 121_072),
+          entry("Copilot/gpt-4o", 128_000),
+          entry("llama-cpp/qwen4-35b-a3b", 4_096),
+        ],
+      }),
+    ).toEqual({ "llama-cpp/qwen4-35b-a3b": 121_072, "Copilot/gpt-4o": 128_000 })
+  })
+
+  test("returns nothing when no window has a strict majority", () => {
+    expect(
+      parseContextWindows({
+        models: [entry("a", 272_000), entry("b", 272_000), entry("c", 131_072), entry("d", 65_536)],
+      }),
+    ).toEqual({})
+    expect(parseContextWindows({ models: [] })).toEqual({})
+  })
+
+  test("ignores malformed entries", () => {
+    expect(
+      parseContextWindows({
+        models: [
+          entry("a", 272_000),
+          entry("b", 272_000),
+          entry("c", 272_000),
+          entry("", 8_192),
+          entry(7, 8_192),
+          entry("d", -1),
+          entry("e", 1.5),
+          null,
+          entry("f", 8_192),
+        ],
+      }),
+    ).toEqual({ f: 8_192 })
+  })
+
+  test("rejects a response without a models array", () => {
+    expect(() => parseContextWindows({ data: [] })).toThrow("missing the models array")
+  })
+})
+
+describe("discoverContextWindows", () => {
+  test("requests the CPA client catalog with the API key", async () => {
+    let request: Request | undefined
+    const windows = await discoverContextWindows({
+      baseURL: "http://cliproxy.test:8317/v1",
+      apiKey: "secret",
+      timeoutMs: 1_000,
+      fetcher: async (input, init) => {
+        request = new Request(input as RequestInfo, init)
+        return Response.json({
+          models: [
+            { slug: "a", context_window: 272_000 },
+            { slug: "b", context_window: 272_000 },
+            { slug: "local", context_window: 32_768 },
+          ],
+        })
+      },
+    })
+
+    expect(request?.url).toBe("http://cliproxy.test:8317/v1/models?client_version=cpa")
+    expect(request?.headers.get("authorization")).toBe("Bearer secret")
+    expect(windows).toEqual({ local: 32_768 })
+  })
+
+  test("reports HTTP failures", async () => {
+    await expect(
+      discoverContextWindows({
+        baseURL: "http://cliproxy.test:8317/v1",
+        timeoutMs: 1_000,
+        fetcher: async () => new Response("nope", { status: 404 }),
+      }),
+    ).rejects.toThrow("context window discovery failed with HTTP 404: nope")
   })
 })

@@ -6,11 +6,14 @@ import {
   acquireMetadataLock,
   cacheInternals,
   catalogCacheIsFresh,
+  contextWindowsCacheIsFresh,
   LOCK_STALE_MS,
   metadataCacheIsFresh,
   readCatalogCache,
+  readContextWindowsCache,
   readMetadataCache,
   writeCatalogCache,
+  writeContextWindowsCache,
   writeMetadataCache,
 } from "./cache.js"
 
@@ -37,6 +40,22 @@ describe("disk cache", () => {
     expect(catalogCacheIsFresh(Date.now())).toBe(true)
     expect(catalogCacheIsFresh(Date.now() - 31_000)).toBe(false)
     expect(metadataCacheIsFresh(Date.now() - 7 * 60 * 60_000)).toBe(false)
+  })
+
+  test("round-trips context windows and rejects invalid limits", async () => {
+    const directory = await root()
+    await writeContextWindowsCache("http://cliproxy.test/v1", { "llama-cpp/local": 121_072 }, directory)
+
+    const cached = await readContextWindowsCache("http://cliproxy.test/v1", directory)
+    expect(cached?.windows).toEqual({ "llama-cpp/local": 121_072 })
+    expect(contextWindowsCacheIsFresh(cached?.fetchedAt ?? 0)).toBe(true)
+    expect(contextWindowsCacheIsFresh(Date.now() - 3 * 60_000)).toBe(false)
+
+    await writeFile(
+      cacheInternals.contextWindowsPath("http://cliproxy.test/v1", directory),
+      JSON.stringify({ version: 1, fetchedAt: Date.now(), windows: { bad: -1 } }),
+    )
+    expect(await readContextWindowsCache("http://cliproxy.test/v1", directory)).toBeUndefined()
   })
 
   test("lets only one process hold the metadata lock", async () => {

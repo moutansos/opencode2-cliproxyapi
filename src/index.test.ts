@@ -131,11 +131,15 @@ describe("plugin", () => {
       await plugin.setup(ctx)
 
       await waitUntil(() => registered.at(-1)?.models[0]?.limit?.context === 400_000)
-      expect(requests).toHaveLength(2)
+      expect(requests).toHaveLength(3)
       const modelRequest = requests.find(
         (request) => request.url === "http://cliproxy.test:8317/v1/models",
       )
       expect(modelRequest?.headers.get("authorization")).toBe("Bearer secret")
+      const contextRequest = requests.find(
+        (request) => request.url === "http://cliproxy.test:8317/v1/models?client_version=cpa",
+      )
+      expect(contextRequest?.headers.get("authorization")).toBe("Bearer secret")
       expect(requests.some((request) => request.url === metadataURL)).toBe(true)
 
       expect(registered.at(-1)?.info).toMatchObject({
@@ -962,6 +966,40 @@ describe("live CLIProxyAPI metadata", () => {
     expect(model.cost).toEqual([{ input: 0, output: 0, cache: { read: 0, write: 0 } }] as Model.Info["cost"])
   })
 
+  test("a Codex catalog window applies only without catalog metadata or a live context", () => {
+    const local = buildModel({
+      providerID,
+      model: { id: "llama-cpp/qwen4-35b-a3b", ownedBy: "llama-cpp-desktop1" },
+      metadata: catalog,
+      contextWindow: 121_072,
+    })
+    expect(local.limit).toEqual({ context: 121_072, output: 30_268 })
+
+    const withOutput = buildModel({
+      providerID,
+      model: { id: "local/coder", live: { limit: { output: 4_096 } } },
+      metadata: {},
+      contextWindow: 16_384,
+    })
+    expect(withOutput.limit).toEqual({ context: 16_384, output: 4_096 })
+
+    const matched = buildModel({
+      providerID,
+      model: { id: "deployment-coder", ownedBy: "acme" },
+      metadata: catalog,
+      contextWindow: 8_192,
+    })
+    expect(matched.limit).toEqual({ context: 131_072, input: 120_000, output: 32_768 })
+
+    const live = buildModel({
+      providerID,
+      model: { id: "local/qwen3:8b", live: { limit: { context: 32_768 } } },
+      metadata: {},
+      contextWindow: 8_192,
+    })
+    expect(live.limit).toEqual({ context: 32_768, output: 8_192 })
+  })
+
   test("resolveLimit never lets output exceed the effective context", () => {
     const fallback = { context: 200_000, output: 32_000 }
     expect(resolveLimit({ live: { context: 4_096, output: 8_192 }, fallback })).toEqual({
@@ -1055,6 +1093,134 @@ describe("plugin live metadata", () => {
       expect(registered.at(-1)?.models.map((model) => model.id)).toEqual(["local/qwen3:8b"])
     } finally {
       if (typeof cleanup === "function") await cleanup()
+      await restoreFetch(originalFetch)
+    }
+  })
+})
+
+describe("plugin Codex catalog context windows", () => {
+  const plain = {
+    object: "list",
+    data: [
+      { id: "llama-cpp/qwen4-35b-a3b", object: "model", owned_by: "llama-cpp-desktop1" },
+      { id: "OpenRouter/qwen/qwen3-32b", object: "model", owned_by: "OpenRouter" },
+      { id: "gpt-5.6-terra", object: "model", owned_by: "acme" },
+      { id: "NewLlama/qwen3:8b", object: "model", owned_by: "ollama", context_length: 32_768 },
+    ],
+  }
+  const codex = (local: number) => ({
+    models: [
+      { slug: "llama-cpp/qwen4-35b-a3b", context_window: local },
+      { slug: "OpenRouter/qwen/qwen3-32b", context_window: 272_000 },
+      { slug: "gpt-5.6-terra", context_window: 1_000_000 },
+      { slug: "NewLlama/qwen3:8b", context_window: 32_768 },
+      { slug: "other-a", context_window: 272_000 },
+      { slug: "other-b", context_window: 272_000 },
+      { slug: "other-c", context_window: 272_000 },
+    ],
+  })
+  const metadataCatalog = {
+    acme: { models: { "gpt-5.6-terra": { limit: { context: 400_000, output: 128_000 } } } },
+  }
+
+  const defaults = buildModel({
+    providerID: "cliproxyapi" as Provider.ID,
+    model: { id: "unknown" },
+    metadata: {},
+  }).limit
+
+  function limits(registered: Registered[]) {
+    return Object.fromEntries((registered.at(-1)?.models ?? []).map((model) => [model.id, model.limit]))
+  }
+
+  test("applies server context windows to models without catalog metadata", async () => {
+    await useCacheDir()
+    const originalFetch = globalThis.fetch
+    const metadataURL = uniqueMetadataURL()
+    globalThis.fetch = async (input) => {
+      const url = String(input)
+      if (url === metadataURL) return Response.json(metadataCatalog)
+      if (url.endsWith("?client_version=cpa")) return Response.json(codex(121_072))
+      return Response.json(plain)
+    }
+
+    try {
+      const { ctx, registered } = context({ baseURL: uniqueBaseURL(), modelMetadataURL: metadataURL })
+      await plugin.setup(ctx)
+      await pluginTesting.settled
+
+      expect(limits(registered)).toEqual({
+        "llama-cpp/qwen4-35b-a3b": { context: 121_072, output: 30_268 },
+        "OpenRouter/qwen/qwen3-32b": defaults,
+        "gpt-5.6-terra": { context: 400_000, output: 128_000 },
+        "NewLlama/qwen3:8b": { context: 32_768, output: 8_192 },
+      })
+    } finally {
+      await restoreFetch(originalFetch)
+    }
+  })
+
+  test("keeps the last windows when the Codex catalog fails and refreshes changes", async () => {
+    await useCacheDir()
+    const originalFetch = globalThis.fetch
+    let response: Response | (() => Response) = () => Response.json(codex(65_536))
+    globalThis.fetch = async (input) => {
+      if (String(input).endsWith("?client_version=cpa")) {
+        return typeof response === "function" ? response() : response
+      }
+      return Response.json(plain)
+    }
+
+    let cleanup: void | (() => void | Promise<void>)
+    try {
+      const { ctx, registered } = context({ baseURL: uniqueBaseURL(), modelMetadataURL: false })
+      cleanup = await plugin.setup(ctx)
+      await pluginTesting.settled
+      expect(limits(registered)["llama-cpp/qwen4-35b-a3b"]?.context).toBe(65_536)
+
+      response = () => new Response("down", { status: 503 })
+      await useCacheDir()
+      await pluginTesting.refresh?.()
+      expect(limits(registered)["llama-cpp/qwen4-35b-a3b"]?.context).toBe(65_536)
+
+      response = () => Response.json(codex(131_072))
+      await pluginTesting.refresh?.()
+      expect(limits(registered)["llama-cpp/qwen4-35b-a3b"]?.context).toBe(131_072)
+    } finally {
+      if (typeof cleanup === "function") await cleanup()
+      await restoreFetch(originalFetch)
+    }
+  })
+
+  test("skips the Codex catalog when disabled or when every model has a live context", async () => {
+    await useCacheDir()
+    const originalFetch = globalThis.fetch
+    const urls: string[] = []
+    let catalogResponse: unknown = plain
+    globalThis.fetch = async (input) => {
+      urls.push(String(input))
+      if (String(input).endsWith("?client_version=cpa")) return Response.json(codex(121_072))
+      return Response.json(catalogResponse)
+    }
+
+    try {
+      const disabled = context({
+        baseURL: uniqueBaseURL(),
+        modelMetadataURL: false,
+        codexContextWindows: false,
+      })
+      await plugin.setup(disabled.ctx)
+      await pluginTesting.settled
+      expect(limits(disabled.registered)["llama-cpp/qwen4-35b-a3b"]).toEqual(defaults)
+
+      catalogResponse = { data: [plain.data[3]] }
+      const complete = context({ baseURL: uniqueBaseURL(), modelMetadataURL: false })
+      await plugin.setup(complete.ctx)
+      await pluginTesting.settled
+      expect(limits(complete.registered)["NewLlama/qwen3:8b"]?.context).toBe(32_768)
+
+      expect(urls.some((url) => url.endsWith("?client_version=cpa"))).toBe(false)
+    } finally {
       await restoreFetch(originalFetch)
     }
   })
