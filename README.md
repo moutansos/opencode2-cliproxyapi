@@ -92,6 +92,8 @@ pick up changes immediately.
 | `modelMetadataURL` | `https://models.dev/api.json` | Dynamic model metadata. Set to `false` to disable enrichment and use only inferred defaults. |
 | `discoveryTimeoutMs` | `10000` | CLIProxyAPI model-discovery timeout. Also bounds the optional, non-blocking metadata request. |
 | `refreshIntervalMs` | `300000` | Background catalog refresh interval. Set to `0` to refresh only at startup. |
+| `serverMetadata` | `true` | For models without models.dev metadata, read the context window, modalities, and reasoning levels CLIProxyAPI knows. See [Server model metadata](#server-model-metadata). Set to `false` to skip both extra requests. |
+| `serverReasoningLevels` | `true` | Build reasoning variants from the server's levels. Set to `false` to keep only the server's context and modalities. |
 | `archiveThread` | `true` | Send the OpenCode session ID as the `X-Thread-Id` header on every model request. CLIProxyAPI's session archive uses that header to group a session's requests together. It does not change which credential CLIProxyAPI selects, because session affinity uses OpenCode's `X-Session-Id` first. Set to `false` to leave the header unset. A header the caller already set is kept, including a different casing such as `x-thread-id`. |
 
 The plugin registers the provider before contacting either service, so a slow
@@ -161,7 +163,10 @@ Each field is merged independently, from highest to lowest priority:
    layers on top of the plugin.
 2. Live metadata from CLIProxyAPI.
 3. The `modelMetadataURL` catalog (models.dev by default).
-4. OpenCode defaults (`context` 200000, `output` 32000).
+4. For models without a catalog match only, the
+   [server model metadata](#server-model-metadata): context, modalities, and
+   reasoning levels.
+5. OpenCode defaults (`context` 200000, `output` 32000).
 
 A live context wins even when it is smaller than the catalog value. Live
 metadata applies even if the model is not in the catalog, if enrichment is
@@ -176,6 +181,64 @@ To keep budgets coherent when a live limit is present, the plugin also:
   the server sends no `max_completion_tokens`. For example, a live context of
   8192 with a catalog output of 32768 resolves to output 2048;
 - caps an inherited input limit to context minus output.
+
+### Server model metadata
+
+Stock CLIProxyAPI leaves most of what it knows about a model out of
+`/v1/models`. That includes these settings on an `openai-compatibility` model,
+which is how a self-hosted llama.cpp or vLLM server is described:
+
+```yaml
+openai-compatibility:
+  - name: "llama-cpp-desktop1"
+    base-url: "http://desktop1:8080/v1"
+    models:
+      - name: "qwen4-35b-a3b"
+        alias: "llama-cpp/qwen4-35b-a3b"
+        max-context-length: 131072
+        input-modalities: [text, image]
+        output-modalities: [text]
+        thinking:
+          levels: [low, high, xhigh, none]
+```
+
+After model discovery the plugin reads them from two other CLIProxyAPI lists in
+the background:
+
+| Source | Field | OpenCode field |
+| --- | --- | --- |
+| Codex-client catalog, `/v1/models?client_version=cpa` | `context_window` | `limit.context` |
+| Codex-client catalog | `supported_reasoning_levels` | `variants`, one per level, setting `reasoningEffort` |
+| Gemini model list, `/v1beta/models` | `supportedInputModalities`, `supportedOutputModalities` | `capabilities.input`, `capabilities.output` |
+
+This metadata applies only to a model without models.dev metadata, so catalog
+models keep their current limits, capabilities, and variants. A
+`context_length` in `/v1/models` still wins over the server context window, and
+image-generation models keep their image defaults.
+
+The Gemini list includes modalities only when CLIProxyAPI knows them. The Codex
+catalog, however, gives every model a context window and reasoning levels,
+copied from the server's default Codex template when CLIProxyAPI knows nothing
+better. The plugin ignores these defaults:
+
+- **Context:** the window shared by more than half of the models (272000 at the
+  time of writing). If no window has a majority, no server window is used.
+- **Reasoning levels:** CLIProxyAPI's `low`, `medium`, `high` default for
+  compatible providers, a level set shared by more than half of the models, and
+  a level set shared by models of more than one `owned_by`. Template levels are
+  server-wide, while configured levels belong to one provider.
+
+As a result, a configured window or level set that matches one of these
+defaults is ignored, as is a level set configured identically on two
+providers. CLIProxyAPI rejects a level that a model does not list, so the plugin
+leaves a model without variants rather than guess. Use
+`serverReasoningLevels: false`, or set `capabilities.reasoning` or `variants`
+for the model in your configuration, when the levels are wrong.
+
+Output budgets follow the live-context rules above. The Codex catalog can be
+several megabytes, so both lists are cached for two minutes under the plugin's
+cache directory and shared by every OpenCode process. If one list fails, its
+last copy stays in use. Set `serverMetadata` to `false` to skip both requests.
 
 ### Customizing discovered models
 

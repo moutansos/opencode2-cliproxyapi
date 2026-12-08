@@ -10,8 +10,11 @@ import {
   metadataCacheIsFresh,
   readCatalogCache,
   readMetadataCache,
+  readServerMetadataCache,
+  serverMetadataCacheIsFresh,
   writeCatalogCache,
   writeMetadataCache,
+  writeServerMetadataCache,
 } from "./cache.js"
 
 async function root() {
@@ -37,6 +40,30 @@ describe("disk cache", () => {
     expect(catalogCacheIsFresh(Date.now())).toBe(true)
     expect(catalogCacheIsFresh(Date.now() - 31_000)).toBe(false)
     expect(metadataCacheIsFresh(Date.now() - 7 * 60 * 60_000)).toBe(false)
+  })
+
+  test("round-trips server metadata and rejects malformed entries", async () => {
+    const directory = await root()
+    const key = "http://cliproxy.test/v1"
+    const server = {
+      codex: { "llama-cpp/local": { context: 121_072, efforts: ["low", "high"] }, other: {} },
+      modalities: { "llama-cpp/local": { input: ["text", "image"], output: ["text"] } },
+    }
+    const fetchedAt = Date.now() - 1_000
+    await writeServerMetadataCache(key, server, fetchedAt, directory)
+
+    expect(await readServerMetadataCache(key, directory)).toEqual({ server, fetchedAt })
+    expect(serverMetadataCacheIsFresh(fetchedAt)).toBe(true)
+    expect(serverMetadataCacheIsFresh(Date.now() - 3 * 60_000)).toBe(false)
+
+    for (const bad of [
+      { codex: { local: { context: -1 } } },
+      { codex: { local: { efforts: "low" } } },
+      { modalities: { local: { input: [1] } } },
+    ]) {
+      await writeServerMetadataCache(key, bad as never, fetchedAt, directory)
+      expect(await readServerMetadataCache(key, directory)).toBeUndefined()
+    }
   })
 
   test("lets only one process hold the metadata lock", async () => {

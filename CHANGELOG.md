@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Models without models.dev metadata now get the context window, input and
+  output modalities, and reasoning levels CLIProxyAPI knows but leaves out of
+  `/v1/models`, such as `max-context-length`, `input-modalities`, and
+  `thinking` on an `openai-compatibility` model (for example a self-hosted
+  llama.cpp server). The plugin reads them in the background from CLIProxyAPI's
+  Codex-client catalog (`/v1/models?client_version=cpa`) and Gemini model list
+  (`/v1beta/models`), and ignores the defaults the Codex catalog fills in for
+  models CLIProxyAPI knows nothing about. Reasoning levels become variants.
+  Models matched by models.dev are unchanged. Set `serverMetadata: false` to
+  skip both requests, or `serverReasoningLevels: false` to skip only the
+  variants.
+
 ## [0.4.2] - 2026-11-10
 
 ### Fixed

@@ -131,11 +131,18 @@ describe("plugin", () => {
       await plugin.setup(ctx)
 
       await waitUntil(() => registered.at(-1)?.models[0]?.limit?.context === 400_000)
-      expect(requests).toHaveLength(2)
+      expect(requests).toHaveLength(4)
       const modelRequest = requests.find(
         (request) => request.url === "http://cliproxy.test:8317/v1/models",
       )
       expect(modelRequest?.headers.get("authorization")).toBe("Bearer secret")
+      for (const url of [
+        "http://cliproxy.test:8317/v1/models?client_version=cpa",
+        "http://cliproxy.test:8317/v1beta/models",
+      ]) {
+        const serverRequest = requests.find((request) => request.url === url)
+        expect(serverRequest?.headers.get("authorization")).toBe("Bearer secret")
+      }
       expect(requests.some((request) => request.url === metadataURL)).toBe(true)
 
       expect(registered.at(-1)?.info).toMatchObject({
@@ -962,6 +969,85 @@ describe("live CLIProxyAPI metadata", () => {
     expect(model.cost).toEqual([{ input: 0, output: 0, cache: { read: 0, write: 0 } }] as Model.Info["cost"])
   })
 
+  test("a server context window applies only without catalog metadata or a live context", () => {
+    const local = buildModel({
+      providerID,
+      model: { id: "llama-cpp/qwen4-35b-a3b", ownedBy: "llama-cpp-desktop1" },
+      metadata: catalog,
+      server: { context: 121_072 },
+    })
+    expect(local.limit).toEqual({ context: 121_072, output: 30_268 })
+
+    const withOutput = buildModel({
+      providerID,
+      model: { id: "local/coder", live: { limit: { output: 4_096 } } },
+      metadata: {},
+      server: { context: 16_384 },
+    })
+    expect(withOutput.limit).toEqual({ context: 16_384, output: 4_096 })
+
+    const matched = buildModel({
+      providerID,
+      model: { id: "deployment-coder", ownedBy: "acme" },
+      metadata: catalog,
+      server: { context: 8_192 },
+    })
+    expect(matched.limit).toEqual({ context: 131_072, input: 120_000, output: 32_768 })
+
+    const live = buildModel({
+      providerID,
+      model: { id: "local/qwen3:8b", live: { limit: { context: 32_768 } } },
+      metadata: {},
+      server: { context: 8_192 },
+    })
+    expect(live.limit).toEqual({ context: 32_768, output: 8_192 })
+  })
+
+  test("server modalities and reasoning levels apply only without catalog metadata", () => {
+    const server = {
+      efforts: ["low", "high", "xhigh", "none"],
+      modalities: { input: ["text", "image"], output: ["text"] },
+    }
+    const local = buildModel({
+      providerID,
+      model: { id: "llama-cpp/qwen4-35b-a3b", ownedBy: "llama-cpp-desktop1" },
+      metadata: catalog,
+      server,
+    })
+    expect(local.capabilities).toEqual({ tools: true, input: ["text", "image"], output: ["text"] })
+    expect(local.variants).toEqual([
+      { id: "low", settings: { reasoningEffort: "low" } },
+      { id: "high", settings: { reasoningEffort: "high" } },
+      { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
+      { id: "none", settings: { reasoningEffort: "none" } },
+    ] as Model.Info["variants"])
+
+    const matched = buildModel({
+      providerID,
+      model: { id: "deployment-coder", ownedBy: "acme" },
+      metadata: catalog,
+      server: { ...server, modalities: { input: ["text"], output: ["text"] } },
+    })
+    expect(matched.capabilities.input).toEqual(["text", "image"])
+    expect(matched.variants).toEqual(
+      buildModel({ providerID, model: { id: "deployment-coder", ownedBy: "acme" }, metadata: catalog }).variants,
+    )
+
+    const image = buildModel({
+      providerID,
+      model: { id: "Copilot/gpt-image-2.5-flare" },
+      metadata: {},
+      server: { modalities: { input: ["text"], output: ["text"] } },
+    })
+    expect(image.capabilities).toEqual({ tools: false, input: ["text", "image"], output: ["image"] })
+
+    const unknown = buildModel({ providerID, model: { id: "local/plain" }, metadata: {}, server: {} })
+    expect(unknown.capabilities).toEqual({ tools: true, input: ["text"], output: ["text"] })
+    expect(unknown.variants).toEqual(
+      buildModel({ providerID, model: { id: "local/plain" }, metadata: {} }).variants,
+    )
+  })
+
   test("resolveLimit never lets output exceed the effective context", () => {
     const fallback = { context: 200_000, output: 32_000 }
     expect(resolveLimit({ live: { context: 4_096, output: 8_192 }, fallback })).toEqual({
@@ -1059,3 +1145,178 @@ describe("plugin live metadata", () => {
     }
   })
 })
+
+describe("plugin server metadata", () => {
+  const plain = {
+    object: "list",
+    data: [
+      { id: "llama-cpp/qwen4-35b-a3b", object: "model", owned_by: "llama-cpp-desktop1" },
+      { id: "OpenRouter/qwen/qwen3-32b", object: "model", owned_by: "OpenRouter" },
+      { id: "OpenRouter/qwen/qwen3-8b", object: "model", owned_by: "OpenRouter" },
+      { id: "gpt-5.6-terra", object: "model", owned_by: "acme" },
+      { id: "NewLlama/qwen3:8b", object: "model", owned_by: "ollama", context_length: 32_768 },
+    ],
+  }
+  const compat = levels("low", "medium", "high")
+  const template = levels("low", "medium", "high", "xhigh", "max")
+  const codex = (local: number) => ({
+    models: [
+      {
+        slug: "llama-cpp/qwen4-35b-a3b",
+        context_window: local,
+        supported_reasoning_levels: levels("low", "high", "xhigh", "none"),
+      },
+      { slug: "OpenRouter/qwen/qwen3-32b", context_window: 272_000, supported_reasoning_levels: compat },
+      { slug: "OpenRouter/qwen/qwen3-8b", context_window: 272_000, supported_reasoning_levels: compat },
+      { slug: "gpt-5.6-terra", context_window: 1_000_000, supported_reasoning_levels: template },
+      { slug: "NewLlama/qwen3:8b", context_window: 272_000, supported_reasoning_levels: template },
+    ],
+  })
+  const gemini = {
+    models: [
+      {
+        name: "models/llama-cpp/qwen4-35b-a3b",
+        inputTokenLimit: 121_072,
+        supportedInputModalities: ["text", "image"],
+        supportedOutputModalities: ["text"],
+      },
+      { name: "models/OpenRouter/qwen/qwen3-32b" },
+      { name: "models/gpt-5.6-terra", supportedInputModalities: ["text"] },
+    ],
+  }
+  const metadataCatalog = {
+    acme: { models: { "gpt-5.6-terra": { limit: { context: 400_000, output: 128_000 } } } },
+  }
+  const defaults = buildModel({
+    providerID: "cliproxyapi" as Provider.ID,
+    model: { id: "unknown" },
+    metadata: {},
+  })
+
+  function models(registered: Registered[]) {
+    return Object.fromEntries((registered.at(-1)?.models ?? []).map((model) => [model.id, model]))
+  }
+
+  function serve(input: { codex?: () => Response; gemini?: () => Response; metadataURL?: string }) {
+    const urls: string[] = []
+    globalThis.fetch = async (request) => {
+      const url = String(request)
+      urls.push(url)
+      if (url === input.metadataURL) return Response.json(metadataCatalog)
+      if (url.endsWith("?client_version=cpa")) return input.codex?.() ?? Response.json(codex(121_072))
+      if (url.endsWith("/v1beta/models")) return input.gemini?.() ?? Response.json(gemini)
+      return Response.json(plain)
+    }
+    return urls
+  }
+
+  test("applies server context, modalities, and levels to models without catalog metadata", async () => {
+    await useCacheDir()
+    const originalFetch = globalThis.fetch
+    const metadataURL = uniqueMetadataURL()
+    serve({ metadataURL })
+
+    try {
+      const { ctx, registered } = context({ baseURL: uniqueBaseURL(), modelMetadataURL: metadataURL })
+      await plugin.setup(ctx)
+      await pluginTesting.settled
+
+      const byID = models(registered)
+      const local = byID["llama-cpp/qwen4-35b-a3b"]!
+      expect(local.limit).toEqual({ context: 121_072, output: 30_268 })
+      expect(local.capabilities.input).toEqual(["text", "image"])
+      expect(local.variants.map((variant) => variant.id)).toEqual(["low", "high", "xhigh", "none"])
+
+      for (const id of ["OpenRouter/qwen/qwen3-32b", "OpenRouter/qwen/qwen3-8b"]) {
+        expect(byID[id]?.limit).toEqual(defaults.limit)
+        expect(byID[id]?.capabilities).toEqual(defaults.capabilities)
+        expect(byID[id]?.variants).toEqual(defaults.variants)
+      }
+      expect(byID["gpt-5.6-terra"]?.limit).toEqual({ context: 400_000, output: 128_000 })
+      expect(byID["NewLlama/qwen3:8b"]?.limit).toEqual({ context: 32_768, output: 8_192 })
+      expect(byID["NewLlama/qwen3:8b"]?.variants).toEqual(defaults.variants)
+    } finally {
+      await restoreFetch(originalFetch)
+    }
+  })
+
+  test("keeps the last metadata for a list that fails and refreshes the other", async () => {
+    await useCacheDir()
+    const originalFetch = globalThis.fetch
+    let local = 65_536
+    let geminiUp = true
+    serve({
+      codex: () => Response.json(codex(local)),
+      gemini: () => (geminiUp ? Response.json(gemini) : new Response("down", { status: 503 })),
+    })
+
+    let cleanup: void | (() => void | Promise<void>)
+    try {
+      const { ctx, registered } = context({ baseURL: uniqueBaseURL(), modelMetadataURL: false })
+      cleanup = await plugin.setup(ctx)
+      await pluginTesting.settled
+      expect(models(registered)["llama-cpp/qwen4-35b-a3b"]?.limit?.context).toBe(65_536)
+
+      await useCacheDir()
+      local = 131_072
+      geminiUp = false
+      await pluginTesting.refresh?.()
+      const model = models(registered)["llama-cpp/qwen4-35b-a3b"]
+      expect(model?.limit?.context).toBe(131_072)
+      expect(model?.capabilities.input).toEqual(["text", "image"])
+    } finally {
+      if (typeof cleanup === "function") await cleanup()
+      await restoreFetch(originalFetch)
+    }
+  })
+
+  test("serverReasoningLevels false keeps the other server metadata", async () => {
+    await useCacheDir()
+    const originalFetch = globalThis.fetch
+    serve({})
+
+    try {
+      const { ctx, registered } = context({
+        baseURL: uniqueBaseURL(),
+        modelMetadataURL: false,
+        serverReasoningLevels: false,
+      })
+      await plugin.setup(ctx)
+      await pluginTesting.settled
+
+      const local = models(registered)["llama-cpp/qwen4-35b-a3b"]
+      expect(local?.limit?.context).toBe(121_072)
+      expect(local?.capabilities.input).toEqual(["text", "image"])
+      expect(local?.variants).toEqual(defaults.variants)
+    } finally {
+      await restoreFetch(originalFetch)
+    }
+  })
+
+  test("serverMetadata false skips both requests", async () => {
+    await useCacheDir()
+    const originalFetch = globalThis.fetch
+    const urls = serve({})
+
+    try {
+      const { ctx, registered } = context({
+        baseURL: uniqueBaseURL(),
+        modelMetadataURL: false,
+        serverMetadata: false,
+      })
+      await plugin.setup(ctx)
+      await pluginTesting.settled
+
+      const local = models(registered)["llama-cpp/qwen4-35b-a3b"]
+      expect(local?.limit).toEqual(defaults.limit)
+      expect(local?.capabilities).toEqual(defaults.capabilities)
+      expect(urls.some((url) => url.includes("client_version") || url.includes("/v1beta/"))).toBe(false)
+    } finally {
+      await restoreFetch(originalFetch)
+    }
+  })
+})
+
+function levels(...efforts: string[]) {
+  return efforts.map((effort) => ({ effort, description: `${effort} reasoning` }))
+}

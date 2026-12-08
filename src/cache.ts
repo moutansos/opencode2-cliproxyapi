@@ -2,11 +2,14 @@ import { createHash } from "node:crypto"
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
-import type { CatalogModel, ModelMetadataCatalog } from "./catalog.js"
+import type { CatalogModel, ModelMetadataCatalog, ServerMetadata } from "./catalog.js"
 
 const CACHE_VERSION = 1
 const METADATA_TTL_MS = 6 * 60 * 60_000
 const CATALOG_TTL_MS = 30_000
+// The Codex catalog is several megabytes on a busy server. Let processes that
+// refresh close together share one download.
+const SERVER_METADATA_TTL_MS = 2 * 60_000
 // Longer than one metadata request. discoveryTimeoutMs defaults to 10s, and a
 // cold models.dev download can use most of that. A shorter stale window lets a
 // second process steal the lock from a download that is still running.
@@ -22,6 +25,12 @@ type MetadataCache = {
   version: number
   fetchedAt: number
   catalog: ModelMetadataCatalog
+}
+
+type ServerMetadataCache = {
+  version: number
+  fetchedAt: number
+  server: ServerMetadata
 }
 
 export function cacheRoot() {
@@ -41,6 +50,10 @@ function catalogPath(key: string, root: string) {
 
 function metadataPath(url: string, root: string) {
   return join(root, `metadata-${cacheKey(url)}.json`)
+}
+
+function serverMetadataPath(key: string, root: string) {
+  return join(root, `server-${cacheKey(key)}.json`)
 }
 
 function lockPath(name: string, root: string) {
@@ -144,6 +157,70 @@ export async function writeMetadataCache(
   await writeJson(metadataPath(url, root), value)
 }
 
+export async function readServerMetadataCache(
+  key: string,
+  root = cacheRoot(),
+): Promise<{ server: ServerMetadata; fetchedAt: number } | undefined> {
+  const value = await readJson(serverMetadataPath(key, root))
+  if (!isRecord(value) || value.version !== CACHE_VERSION) return
+  if (!isRecord(value.server) || typeof value.fetchedAt !== "number") return
+  const { codex, modalities } = value.server
+  if (codex !== undefined && !isRecordOf(codex, isCodexCatalogEntry)) return
+  if (modalities !== undefined && !isRecordOf(modalities, isModalities)) return
+
+  return { server: value.server as ServerMetadata, fetchedAt: value.fetchedAt }
+}
+
+/**
+ * `fetchedAt` is when every part was last downloaded together. A refresh that
+ * updates only one part keeps the older time so the next refresh retries.
+ */
+export async function writeServerMetadataCache(
+  key: string,
+  server: ServerMetadata,
+  fetchedAt: number,
+  root = cacheRoot(),
+) {
+  const value: ServerMetadataCache = {
+    version: CACHE_VERSION,
+    fetchedAt,
+    server,
+  }
+  await writeJson(serverMetadataPath(key, root), value)
+}
+
+export function serverMetadataCacheIsFresh(fetchedAt: number, now = Date.now()) {
+  return now - fetchedAt < SERVER_METADATA_TTL_MS
+}
+
+function isRecordOf(value: unknown, item: (value: unknown) => boolean) {
+  return isRecord(value) && Object.values(value).every(item)
+}
+
+function isTokenLimit(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+}
+
+function isStringList(value: unknown) {
+  return Array.isArray(value) && value.every((item) => typeof item === "string")
+}
+
+function isCodexCatalogEntry(value: unknown) {
+  return (
+    isRecord(value) &&
+    (value.context === undefined || isTokenLimit(value.context)) &&
+    (value.efforts === undefined || isStringList(value.efforts))
+  )
+}
+
+function isModalities(value: unknown) {
+  return (
+    isRecord(value) &&
+    (value.input === undefined || isStringList(value.input)) &&
+    (value.output === undefined || isStringList(value.output))
+  )
+}
+
 async function tryAcquire(path: string): Promise<(() => Promise<void>) | undefined> {
   const token = `${process.pid}.${Date.now()}.${Math.random()}`
   let handle: Awaited<ReturnType<typeof open>> | undefined
@@ -217,6 +294,7 @@ export async function acquireMetadataLock(
 export const cacheInternals = {
   cacheKey,
   catalogPath,
+  serverMetadataPath,
   metadataPath,
   lockPath,
   writeJson,
